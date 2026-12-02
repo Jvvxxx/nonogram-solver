@@ -884,7 +884,190 @@ function parsePuzzle(text) {
   return { W, H, rclues, cclues };
 }
 
-function solvePuzzle(puz, cap) {
+// Nogood-learning fallback search (round-2 polish). Used only for 40-50 puzzles
+// that the pipeline above leaves unsolved: on those, belief-propagation
+// decisions contradict often enough that the plain search stalls, but each
+// contradiction can be shrunk to a small set of decisions (a "nogood", usually
+// 2-25 cells) that must not all hold at once. Learning those nogoods and
+// unit-propagating them prunes the search enough to finish puzzles the plain
+// search cannot (measured: an extra-set 44x45 puzzle solves in ~90M work units
+// this way, where the plain search fails). On 60-70 puzzles it was measured to
+// fail even at 400M units, so it is never run there. All state is local to one
+// call; the grid is only copied back when a full solution is found, so a failed
+// fallback can never regress a puzzle. Work is budgeted by the same counted
+// units as the rest of the solver (never the clock), so two runs are identical.
+function nogoodSearch(rootSt, sc) {
+  const nogoods = [];
+  const baseState = cloneState(rootSt);
+  // Exact propagation plus unit propagation over learned nogoods, to a fixpoint.
+  // A nogood is a list of (idx, value) that cannot all hold; if all but one hold,
+  // the last is forced to the opposite value; if all hold, contradiction.
+  function propagateNG(st, seeds) {
+    for (;;) {
+      if (!propagate(st, sc, seeds)) return false;
+      let forcedAny = false;
+      const newSeeds = [];
+      for (const ng of nogoods) {
+        let unsetIdx = -1;
+        let unsetV = 0;
+        let nUnset = 0;
+        let dead = false;
+        for (const lit of ng) {
+          const gv = st.g[lit.idx];
+          if (gv === UNKNOWN) {
+            nUnset++;
+            unsetIdx = lit.idx;
+            unsetV = lit.v;
+            if (nUnset > 1) break;
+          } else if (gv !== lit.v) {
+            dead = true;
+            break;
+          }
+        }
+        if (dead) continue;
+        if (nUnset === 0) return false;
+        if (nUnset === 1) {
+          const y = Math.floor(unsetIdx / st.W);
+          const x = unsetIdx % st.W;
+          const opp = unsetV === FILLED ? EMPTY : FILLED;
+          st.g[unsetIdx] = opp;
+          st.rowUnk[y]--;
+          st.colUnk[x]--;
+          st.unk--;
+          newSeeds.push(y, st.H + x);
+          forcedAny = true;
+        }
+      }
+      if (!forcedAny) return true;
+      seeds = newSeeds;
+    }
+  }
+  // Does baseState + this subset of decisions contradict under propagateNG?
+  // Seeds only the lines the subset touches (the base is already at a fixpoint).
+  function checkSubset(sub) {
+    const st = cloneState(baseState);
+    for (const a of sub) {
+      const y = Math.floor(a.idx / st.W);
+      const x = a.idx % st.W;
+      if (st.g[a.idx] === UNKNOWN) {
+        st.g[a.idx] = a.v;
+        st.rowUnk[y]--;
+        st.colUnk[x]--;
+        st.unk--;
+      } else if (st.g[a.idx] !== a.v) {
+        return true;
+      }
+    }
+    const seedSet = new Set();
+    for (const a of sub) {
+      seedSet.add(Math.floor(a.idx / st.W));
+      seedSet.add(st.H + (a.idx % st.W));
+    }
+    return !propagateNG(st, [...seedSet]);
+  }
+  // Shrink a contradicting decision stack to a small nogood: binary-search the
+  // smallest contradicting prefix, then a bounded chunked/single deletion pass.
+  function minimizeCore(decisions) {
+    if (decisions.length === 0) return null;
+    if (!checkSubset(decisions)) return null;
+    let lo = 1;
+    let hi = decisions.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (checkSubset(decisions.slice(0, mid))) hi = mid;
+      else lo = mid + 1;
+    }
+    let C = decisions.slice(0, lo);
+    let budget = 6;
+    const chunk = Math.max(4, Math.floor(C.length / 6));
+    for (let i = 0; i < C.length && budget > 0; ) {
+      const trial = C.slice(0, i).concat(C.slice(i + chunk));
+      if (trial.length === C.length) break;
+      budget--;
+      if (checkSubset(trial)) C = trial;
+      else i += chunk;
+    }
+    for (let i = 0; i < C.length && budget > 0; i++) {
+      const trial = C.slice(0, i).concat(C.slice(i + 1));
+      budget--;
+      if (checkSubset(trial)) {
+        C = trial;
+        i--;
+      }
+    }
+    return C;
+  }
+  function pickCell(st) {
+    let bestIdx = -1;
+    let bestCert = -1;
+    let bestB = 0.5;
+    for (let i = 0; i < st.g.length; i++) {
+      if (st.g[i] !== UNKNOWN) continue;
+      const b = st.beliefs ? st.beliefs[i] : 0.5;
+      const cert = b > 0.5 ? b - 0.5 : 0.5 - b;
+      if (cert > bestCert) {
+        bestCert = cert;
+        bestIdx = i;
+        bestB = b;
+      }
+    }
+    return bestIdx < 0 ? null : { idx: bestIdx, b: bestB };
+  }
+  function searchNG(st, depth, decisions) {
+    if (workUsed > workCap) throw ABORT;
+    if (st.unk === 0) return st;
+    if (depth >= 800) return null;
+    if (depth > 0 && depth % 16 === 0 && st.rowMsg) {
+      const bp = runBP(st, sc.wsc, { rowMsg: st.rowMsg, colMsg: st.colMsg });
+      st.beliefs = bp.beliefs;
+      st.rowMsg = bp.rowMsg;
+      st.colMsg = bp.colMsg;
+    }
+    if (!st.beliefs) {
+      const bp = runBP(st, sc.wsc, null);
+      st.beliefs = bp.beliefs;
+      st.rowMsg = bp.rowMsg;
+      st.colMsg = bp.colMsg;
+    }
+    let pick = pickCell(st);
+    if (!pick) return null;
+    if (Math.abs(pick.b - 0.5) < 0.4 && st.rowMsg) {
+      const bp = runBP(st, sc.wsc, { rowMsg: st.rowMsg, colMsg: st.colMsg });
+      st.beliefs = bp.beliefs;
+      st.rowMsg = bp.rowMsg;
+      st.colMsg = bp.colMsg;
+      pick = pickCell(st);
+      if (!pick) return null;
+    }
+    const y = Math.floor(pick.idx / st.W);
+    const x = pick.idx % st.W;
+    const order = pick.b > 0.5 ? [FILLED, EMPTY] : [EMPTY, FILLED];
+    for (const val of order) {
+      const child = cloneState(st);
+      child.g[pick.idx] = val;
+      child.rowUnk[y]--;
+      child.colUnk[x]--;
+      child.unk--;
+      const decs = decisions.concat([{ idx: pick.idx, v: val }]);
+      if (propagateNG(child, [y, st.H + x])) {
+        const r = searchNG(child, depth + 1, decs);
+        if (r) return r;
+      } else if (nogoods.length < 300) {
+        const core = minimizeCore(decs);
+        if (core && core.length >= 2 && core.length <= 80) nogoods.push(core);
+      }
+    }
+    return null;
+  }
+  const root = cloneState(rootSt);
+  const bp = runBP(root, sc.wsc, null);
+  root.beliefs = bp.beliefs;
+  root.rowMsg = bp.rowMsg;
+  root.colMsg = bp.colMsg;
+  return searchNG(root, 0, []);
+}
+
+function solvePuzzle(puz, cap, remainingBefore) {
   const { W, H, rclues, cclues } = puz;
   let maxK = 0;
   for (const c of rclues) if (c.length > maxK) maxK = c.length;
@@ -918,6 +1101,25 @@ function solvePuzzle(puz, cap) {
           st.colMsg = bp.colMsg;
           const r = search(st, sc, 0, Infinity);
           if (r && r !== SEARCH_UNKNOWN) {
+            st.g.set(r.g);
+            solved = true;
+          }
+        }
+      }
+    }
+    // Nogood-learning fallback, 40-50 tier only: if the pipeline above left the
+    // puzzle unsolved, spend a bounded fallback allowance on it (at most half of
+    // what is left of the run's budget, so the puzzles still to come are never
+    // starved). It works on a clone and only replaces the grid when it finds a
+    // full solution.
+    if (!solved && st.unk > 0) {
+      const m = Math.max(W, H);
+      if (m > 30 && m <= 50) {
+        const fbCap = Math.min(120000000, Math.floor((remainingBefore - workUsed) * 0.5));
+        if (fbCap > 0) {
+          workCap = workUsed + fbCap;
+          const r = nogoodSearch(st, sc);
+          if (r) {
             st.g.set(r.g);
             solved = true;
           }
@@ -964,7 +1166,7 @@ for (let i = 0; i < puzzles.length; i++) {
   const cap = Math.max(1000, Math.floor((remaining * puzzles[i].weight) / wsum));
   let res;
   try {
-    res = solvePuzzle(puz, cap);
+    res = solvePuzzle(puz, cap, remaining);
   } catch {
     res = { grid: new Int8Array(puz.W * puz.H), W: puz.W, H: puz.H, solved: false, workUsed: 0 };
   }
